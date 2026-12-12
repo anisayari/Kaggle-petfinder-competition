@@ -1,144 +1,70 @@
 import pandas as pd
 import numpy as np
-from tqdm import tqdm
-import seaborn as sns
-sns.set_style("darkgrid")
-
-import cv2
-import xgboost as xgb
-
-from ml_metrics import quadratic_weighted_kappa
+from sklearn.metrics import cohen_kappa_score
 
 import difflib
 
-import matplotlib.pyplot as plt
-from pandas.io.json import json_normalize
+from pandas import json_normalize
 
 import os
-import warnings
 
 from sklearn.decomposition import NMF
 from sklearn.feature_extraction.text import TfidfVectorizer, CountVectorizer
 from sklearn.metrics import mean_squared_error
-from sklearn.metrics import confusion_matrix as sk_cmatrix
 from sklearn.model_selection import StratifiedKFold
 from sklearn.decomposition import TruncatedSVD
 import json
 import scipy as sp
-import langid
-from PIL import Image
-from functools import partial
 from math import sqrt
-from collections import Counter
-import lightgbm as lgb
 
-np.random.seed(369)
 from os.path import join as jp
 
 # Any results you write to the current directory are saved as output.
 input_dir = jp(os.pardir, 'input')
 
-warnings.simplefilter(action='ignore', category=FutureWarning)
 train_data_path = "../input/petfinder-adoption-prediction/train/train.csv"
 test_data_path = '../input/petfinder-adoption-prediction/test/test.csv'
 
 
-# Global function
-class OptimizedRounder(object):
-    def __init__(self):
-        self.coef_ = 0
+def quadratic_weighted_kappa(y, predictions):
+    return cohen_kappa_score(y, predictions, labels=range(5), weights="quadratic")
 
-    def _kappa_loss(self, coef, X, y):
-        X_p = np.copy(X)
-        for i, pred in enumerate(X_p):
-            if pred < coef[0]:
-                X_p[i] = 0
-            elif pred >= coef[0] and pred < coef[1]:
-                X_p[i] = 1
-            elif pred >= coef[1] and pred < coef[2]:
-                X_p[i] = 2
-            elif pred >= coef[2] and pred < coef[3]:
-                X_p[i] = 3
-            else:
-                X_p[i] = 4
 
-        ll = quadratic_weighted_kappa(y, X_p)
-        return -ll
+class OptimizedRounder:
+    """Fit ordered decision thresholds only after generating out-of-fold predictions."""
 
     def fit(self, X, y):
-        loss_partial = partial(self._kappa_loss, X=X, y=y)
-        initial_coef = [0.5, 1.5, 2.5, 3.5]
-        self.coef_ = sp.optimize.minimize(loss_partial, initial_coef, method='nelder-mead')
+        def loss(coef):
+            return -quadratic_weighted_kappa(y, self.predict(X, coef))
 
-    def predict(self, X, coef):
-        X_p = np.copy(X)
-        for i, pred in enumerate(X_p):
-            if pred < coef[0]:
-                X_p[i] = 0
-            elif pred >= coef[0] and pred < coef[1]:
-                X_p[i] = 1
-            elif pred >= coef[1] and pred < coef[2]:
-                X_p[i] = 2
-            elif pred >= coef[2] and pred < coef[3]:
-                X_p[i] = 3
-            else:
-                X_p[i] = 4
-        return X_p
+        result = sp.optimize.minimize(loss, [0.5, 1.5, 2.5, 3.5], method="Nelder-Mead")
+        self.coef_ = np.sort(result.x)
+        return self
+
+    def predict(self, X, coef=None):
+        values = np.asarray(X)
+        if not np.isfinite(values).all():
+            raise ValueError("Predictions must be finite")
+        thresholds = self.coef_ if coef is None else np.sort(coef)
+        return np.searchsorted(thresholds, values, side="right")
 
     def coefficients(self):
-        return self.coef_['x']
+        return self.coef_.copy()
 
 
-def impact_coding(data, feature, target='y'):
+def impact_coding(data, feature, target="y", n_folds=20):
+    """Estimate each training row's category mean without that fold's targets."""
     from sklearn.model_selection import KFold
 
-    '''
-    In this implementation we get the values and the dictionary as two different steps.
-    This is just because initially we were ignoring the dictionary as a result variable.
+    splits = KFold(n_splits=min(n_folds, len(data)), shuffle=True, random_state=42)
+    encoded = pd.Series(index=data.index, dtype=float)
+    for train_idx, valid_idx in splits.split(data):
+        fold = data.iloc[train_idx]
+        mapping = fold.groupby(feature, observed=True)[target].mean()
+        values = data.iloc[valid_idx][feature].map(mapping).astype(float)
+        encoded.iloc[valid_idx] = values.fillna(fold[target].mean()).to_numpy()
+    return encoded, data.groupby(feature, observed=True)[target].mean(), data[target].mean()
 
-    In this implementation the KFolds use shuffling. If you want reproducibility the cv
-    could be moved to a parameter.
-    '''
-    n_folds = 20
-    n_inner_folds = 10
-    impact_coded = pd.Series()
-
-    oof_default_mean = data[target].mean()  # Gobal mean to use by default (you could further tune this)
-    kf = KFold(n_splits=n_folds, shuffle=True)
-    oof_mean_cv = pd.DataFrame()
-    split = 0
-    for infold, oof in kf.split(data[feature]):
-        impact_coded_cv = pd.Series()
-        kf_inner = KFold(n_splits=n_inner_folds, shuffle=True)
-        inner_split = 0
-        inner_oof_mean_cv = pd.DataFrame()
-        oof_default_inner_mean = data.iloc[infold][target].mean()
-        for infold_inner, oof_inner in kf_inner.split(data.iloc[infold]):
-            # The mean to apply to the inner oof split (a 1/n_folds % based on the rest)
-            oof_mean = data.iloc[infold_inner].groupby(by=feature)[target].mean()
-            impact_coded_cv = impact_coded_cv.append(data.iloc[infold].apply(
-                lambda x: oof_mean[x[feature]]
-                if x[feature] in oof_mean.index
-                else oof_default_inner_mean
-                , axis=1))
-
-            # Also populate mapping (this has all group -> mean for all inner CV folds)
-            inner_oof_mean_cv = inner_oof_mean_cv.join(pd.DataFrame(oof_mean), rsuffix=inner_split, how='outer')
-            inner_oof_mean_cv.fillna(value=oof_default_inner_mean, inplace=True)
-            inner_split += 1
-
-        # Also populate mapping
-        oof_mean_cv = oof_mean_cv.join(pd.DataFrame(inner_oof_mean_cv), rsuffix=split, how='outer')
-        oof_mean_cv.fillna(value=oof_default_mean, inplace=True)
-        split += 1
-
-        impact_coded = impact_coded.append(data.iloc[oof].apply(
-            lambda x: inner_oof_mean_cv.loc[x[feature]].mean()
-            if x[feature] in inner_oof_mean_cv.index
-            else oof_default_mean
-            , axis=1))
-
-    return impact_coded, oof_mean_cv.mean(axis=1), oof_default_mean
 
 def frequency_encoding(df, col_name):
     new_name = "{}_counts".format(col_name)
@@ -155,6 +81,7 @@ def rmse(actual, predicted):
 
 
 def detect_language(description):
+    import langid
     lang = langid.classify(description)[0]
     if lang in ['fi', 'lb', 'pl', 'nb', 'eo', 'et', 'pt', 'lt',
                 'no', 'de', 'tl', 'nl', 'da', 'ro', 'fr', 'it',
@@ -277,11 +204,9 @@ def get_contacts_source(description):
     return
 
 
-print('[INFO] Import Done')
-
-
 def extract_features(df):
-    print('here______________________________')
+    import cv2
+    from tqdm import tqdm
     from tensorflow.keras.applications.densenet import preprocess_input, DenseNet121
     from tensorflow.keras.models import Model
     from tensorflow.keras.layers import GlobalAveragePooling2D, Input, Lambda, AveragePooling1D
@@ -400,6 +325,8 @@ def extract_features(df):
 
 
 def features_engineering(dfs):
+    from PIL import Image
+    from tqdm import tqdm
     def get_sentiments(df, subfolder):
         sentiments = []
         pet_ids = df.PetID
@@ -616,7 +543,7 @@ def features_engineering(dfs):
         df_ = get_image_details(df_, 'petfinder-adoption-prediction/' + kind + '_images')
         df_ = get_sentiments(df_, 'petfinder-adoption-prediction/' + kind + '_sentiment')
         dfs[i] = df_
-    df = dfs[0].append(dfs[1])
+    df = pd.concat(dfs, ignore_index=True)
     del dfs,df_
     df['PureBreed'] = np.where((df['Breed2'] == 0), 1, 0)
 
@@ -635,8 +562,8 @@ def features_engineering(dfs):
     df["state_population"] = df.State.map(state_population)
     df['State'] = df.State.map(state_label)
 
-    df['Breed2_augmented'].fillna(0)
-    df['Breed1_augmented'].fillna(0)
+    df['Breed2_augmented'] = df['Breed2_augmented'].fillna(0)
+    df['Breed1_augmented'] = df['Breed1_augmented'].fillna(0)
 
     # Add breed details
     with open('../input/breed-details/rating.json', encoding="utf8") as f:
@@ -663,7 +590,7 @@ def features_engineering(dfs):
                      df_dog["Tolerates Cold Weather"]+df_dog["Tolerates Hot Weather"])/27.0
 
         df["Size"].fillna(3,inplace=True)
-        df_cat = df_cat.append(df_dog)
+        df_cat = pd.concat([df_cat, df_dog])
         df['Score'] = df_cat.Score
         df = df[['Score','Size']]
         return df
@@ -677,7 +604,7 @@ def features_engineering(dfs):
         if i == 0:
             df_breed_detail = df_tmp_key
         else:
-            df_breed_detail = df_breed_detail.append(df_tmp_key)
+            df_breed_detail = pd.concat([df_breed_detail, df_tmp_key])
     del df_tmp_key
 
     df_breed_detail = summarize_data(df_breed_detail)
@@ -840,143 +767,70 @@ def features_engineering(dfs):
     reduce_mem_usage(df)
     return df
 
-print('[INFO] Function defined')
 
 # MODELISATION
-def run_cv_model(df_train, df_test, target, model_fn, params={}, eval_fn=None, label='model', N_SPLITS=5):
+def run_cv_model(df_train, df_test, target, model_fn, params=None, eval_fn=None,
+                 label="model", N_SPLITS=5):
+    """Produce one continuous prediction per held-out row and average test estimates."""
     kf = StratifiedKFold(n_splits=N_SPLITS, random_state=42, shuffle=True)
-    fold_splits = kf.split(df_train, target)
-    cv_scores = []
-    qwk_scores = []
-    pred_full_test = 0
-    pred_train = np.zeros((df_train.shape[0], N_SPLITS))
-    all_coefficients = np.zeros((N_SPLITS, 4))
-    feature_importance_df = pd.DataFrame()
-    i = 1
-    for dev_index, val_index in fold_splits:
-        print('Started ' + label + ' fold ' + str(i) + '/' + str(N_SPLITS))
-        if isinstance(df_train, pd.DataFrame):
-            dev_X, val_X = df_train.iloc[dev_index], df_train.iloc[val_index]
-            dev_y, val_y = target[dev_index], target[val_index]
-        else:
-            dev_X, val_X = df_train[dev_index], df_train[val_index]
-            dev_y, val_y = target[dev_index], target[val_index]
-        params2 = params.copy()
-        print(df_test.shape)
-        pred_val_y, pred_test_y, importances, coefficients, qwk = model_fn(dev_X, dev_y, val_X, val_y, df_test, params2,
-                                                                           label)
-        pred_full_test = pred_full_test + pred_test_y
-        pred_train[val_index] = pred_val_y
-        all_coefficients[i - 1, :] = coefficients
+    target = np.asarray(target)
+    pred_train = np.empty(len(df_train))
+    pred_test = np.zeros(len(df_test))
+    cv_scores, qwk_scores, importance = [], [], []
+    for fold, (dev, valid) in enumerate(kf.split(df_train, target), start=1):
+        estimates, predictions, weights = model_fn(
+            df_train.iloc[dev], target[dev], df_train.iloc[valid], target[valid],
+            df_test, dict(params or {}), label)
+        pred_train[valid] = np.asarray(estimates).reshape(-1)
+        pred_test += np.asarray(predictions).reshape(-1) / N_SPLITS
         if eval_fn is not None:
-            cv_score = eval_fn(val_y, pred_val_y)
-            cv_scores.append(cv_score)
-            qwk_scores.append(qwk)
-            print(label + ' cv score {}: RMSE {} QWK {}'.format(i, cv_score, qwk))
-        fold_importance_df = pd.DataFrame()
-        fold_importance_df['feature'] = df_train.columns.values
-        fold_importance_df['importance'] = importances
-        fold_importance_df['fold'] = i
-        feature_importance_df = pd.concat([feature_importance_df, fold_importance_df], axis=0)
-        i += 1
-    print('{} cv RMSE scores : {}'.format(label, cv_scores))
-    print('{} cv mean RMSE score : {}'.format(label, np.mean(cv_scores)))
-    print('{} cv std RMSE score : {}'.format(label, np.mean(cv_scores)))
-    print('{} cv QWK scores : {}'.format(label, qwk_scores))
-    print('{} cv mean QWK score : {}'.format(label, np.mean(qwk_scores)))
-    print('{} cv std QWK score : {}'.format(label, np.std(qwk_scores)))
-    pred_full_test = pred_full_test / float(N_SPLITS)
-    results = {'label': label,
-               'train': pred_train, 'test': pred_full_test,
-               'cv': cv_scores, 'qwk': qwk_scores,
-               'importance': feature_importance_df,
-               'coefficients': all_coefficients}
-    return results
+            cv_scores.append(eval_fn(target[valid], pred_train[valid]))
+        # Never fit thresholds on the same labels used for a validation score.
+        classes = np.digitize(pred_train[valid], [0.5, 1.5, 2.5, 3.5])
+        qwk_scores.append(quadratic_weighted_kappa(target[valid], classes))
+        importance.append(pd.DataFrame({"feature": df_train.columns,
+                                        "importance": weights, "fold": fold}))
+    if cv_scores:
+        print(f"{label} RMSE mean {np.mean(cv_scores):.5f}, std {np.std(cv_scores):.5f}")
+    print(f"{label} QWK mean {np.mean(qwk_scores):.5f}, std {np.std(qwk_scores):.5f}")
+    return {"label": label, "train": pred_train, "test": pred_test, "cv": cv_scores,
+            "qwk": qwk_scores, "importance": pd.concat(importance, ignore_index=True)}
+
 
 def runGB(train_X, train_y, test_X, test_y, test_X2, params, mode):
-    test_y = test_y.astype(int).tolist()
-    print('Train GB')
-    num_rounds = params.pop('num_rounds')
-    verbose_eval = params.pop('verbose_eval')
-    early_stop = None
-    if params.get('early_stop'):
-        early_stop = params.pop('early_stop')
+    rounds = params.pop("num_rounds")
+    interval = params.pop("verbose_eval")
+    early_stop = params.pop("early_stop", None)
+    if mode == "LGB":
+        import lightgbm as lgb
 
-    if mode == 'XGB':
-        d_train = xgb.DMatrix(data=train_X, label=train_y, feature_names=train_X.columns)
-        d_valid = xgb.DMatrix(data=test_X, label=test_y, feature_names=test_X.columns)
-        watchlist = [(d_train, 'train'), (d_valid, 'valid')]
-        model = xgb.train(dtrain=d_train,
-                          num_boost_round=num_rounds, evals=watchlist,
-                          early_stopping_rounds=early_stop, verbose_eval=verbose_eval, params=params)
+        train = lgb.Dataset(train_X, label=train_y)
+        valid = lgb.Dataset(test_X, label=test_y, reference=train)
+        callbacks = [lgb.log_evaluation(interval)]
+        if early_stop:
+            callbacks.append(lgb.early_stopping(early_stop, verbose=False))
+        model = lgb.train(params, train, num_boost_round=rounds,
+                          valid_sets=[valid], callbacks=callbacks)
+        return model.predict(test_X), model.predict(test_X2), model.feature_importance()
+    if mode == "XGB":
+        import xgboost as xgb
 
-        pred_test_y = model.predict(xgb.DMatrix(test_X, feature_names=train_X.columns),
-                                    ntree_limit=model.best_ntree_limit)
-        pred_test_y2 = model.predict(xgb.DMatrix(test_X2, feature_names=test_X.columns),
-                                     ntree_limit=model.best_ntree_limit)
+        train = xgb.DMatrix(train_X, label=train_y)
+        valid = xgb.DMatrix(test_X, label=test_y)
+        model = xgb.train(params, train, num_boost_round=rounds, evals=[(valid, "valid")],
+                          early_stopping_rounds=early_stop, verbose_eval=interval)
+        end = model.best_iteration + 1 if early_stop else rounds
+        weights = model.get_score()
+        return (model.predict(valid, iteration_range=(0, end)),
+                model.predict(xgb.DMatrix(test_X2), iteration_range=(0, end)),
+                [weights.get(name, 0) for name in train_X.columns])
+    raise ValueError(f"Unknown model: {mode}")
 
-    elif mode == 'LGB':
-        d_train = lgb.Dataset(train_X, label=train_y)
-        d_valid = lgb.Dataset(test_X, label=test_y)
-        watchlist = [d_train, d_valid]
-        model = lgb.train(params,
-                          train_set=d_train,
-                          num_boost_round=num_rounds,
-                          valid_sets=watchlist,
-                          verbose_eval=verbose_eval,
-                          early_stopping_rounds=early_stop)
-        pred_test_y = model.predict(test_X, num_iteration=model.best_iteration)
-        pred_test_y2 = model.predict(test_X2, num_iteration=model.best_iteration)
-    elif mode == 'CTB':
-        pass
 
-    print('Predict 1/2')
-    optR = OptimizedRounder()
-    optR.fit(pred_test_y, test_y)
-    coefficients = optR.coefficients()
-    pred_test_y = optR.predict(pred_test_y, coefficients)
-    print("Valid Counts = ", Counter(test_y))
-    print("Predicted Counts = ", Counter(pred_test_y))
-    print("Coefficients = ", coefficients)
-    qwk = quadratic_weighted_kappa(test_y, pred_test_y)
-    print("QWK = ", qwk)
-    print('Predict 2/2')
-    if mode == 'LGB':
-        importance = model.feature_importance()
-    elif mode == 'XGB':
-        importance = 0
-    return pred_test_y.reshape(-1, 1), pred_test_y2.reshape(-1, 1), importance, coefficients, qwk
-
-def run_model(df_train, df_test):
-    target = df_train['AdoptionSpeed']
-    train = df_train.drop(['PetID'], axis=1)
-    test_id = df_test[['PetID']]
-    df_test = df_test.drop('PetID', axis=1)
-
-    test = df_test
-    categorical_features =  list(train.select_dtypes(include=['category']).columns)
-    print(categorical_features)
-    #train.drop(categorical_features, axis=1, inplace=True)
-    #df_test.drop(categorical_features, axis=1, inplace=True)
-    """
-    impact_coding_map = {}
-    for f in categorical_features:
-        print("Impact coding for {}".format(f))
-        train["impact_encoded_{}".format(f)], impact_coding_mapping, default_coding = \
-                                                    impact_coding(train, f,target="AdoptionSpeed")
-        impact_coding_map[f] = (impact_coding_mapping, default_coding)
-        mapping, default_mean = impact_coding_map[f]
-        test["impact_encoded_{}".format(f)] = test.apply(lambda x: mapping[x[f]] if x[f] in mapping
-        else default_mean, axis=1)
-
-    for cat in categorical_features:
-        train = frequency_encoding(train, cat)
-        test = frequency_encoding(test, cat)
-    """
-
-    train = train.drop(['AdoptionSpeed'], axis=1)
-
-    é
+def run_model(df_train, df_test, n_splits=5):
+    target = df_train["AdoptionSpeed"].astype(int)
+    train = df_train.drop(columns=["PetID", "AdoptionSpeed"])
+    test = df_test[train.columns]
 
     lgb_params = {'application': 'regression',
               'boosting': 'gbdt',
@@ -996,65 +850,19 @@ def run_model(df_train, df_test):
               'verbose_eval': 100,
               'num_rounds': 10000, }
 
-    xgb_params = {
-        'booster':'gbtree',
-        'eval_metric': 'rmse',
-        'num_leaves': 90,
-        'max_depth': 300,
-        'learning_rate': 0.01,
-        'bagging_fraction': 0.85,
-        'feature_fraction': 0.8,
-        'min_split_gain': 0.02,
-        'min_child_samples':100,
-        'min_child_weight': 0.02,
-        'lambda_l2': 0.0475,
-        'verbose_eval': 1,
-        'data_random_seed': 17,
-        'early_stop': 900,
-        'num_rounds': 10000
- }
-    #'tree_method': 'gpu_hist',
-    #s'device': 'gpu',
+    results = run_cv_model(train, test, target, runGB, lgb_params, rmse, "LGB", n_splits)
+    importance = results["importance"].groupby("feature")["importance"].mean()
+    print(importance.sort_values(ascending=False).head(20))
+    print("Out-of-fold RMSE", rmse(target, results["train"]))
 
-    cat_params = {
-    }
+    rounder = OptimizedRounder().fit(results["train"], target)
+    print("Submission thresholds", rounder.coefficients())
+    predictions = rounder.predict(results["test"])
+    return pd.DataFrame({"PetID": df_test["PetID"].to_numpy(), "AdoptionSpeed": predictions})
 
-    results = run_cv_model(train, test, target, runGB, lgb_params, rmse, 'LGB', N_SPLITS)
-    imports = results['importance'].groupby('feature')['feature', 'importance'].mean().reset_index()
-    imports.reset_index(inplace=True,drop=False)
-    imports = imports.sort_values('importance', ascending=False)
-    print(imports)
-    optR = OptimizedRounder()
-    coefficients_ = np.mean(results['coefficients'], axis=0)
-    print(coefficients_)
-    #manually adjust coefs
-    #coefficients_[0] = 1.65   #1.66
-    #coefficients_[1] = 2.15   #2.13
-    #coefficients_[2] = 2.60
-    #coefficients_[3] = 2.8
-    train_predictions = [r[0] for r in results['train']]
-    train_predictions = optR.predict(train_predictions, coefficients_).astype(int)
-
-    test_predictions = [r[0] for r in results['test']]
-    test_predictions = optR.predict(test_predictions, coefficients_).astype(int)
-
-    print(Counter(train_predictions), Counter(test_predictions))
-    print('[RESULT] ON TRAINING SET')
-    print('QWK {}', format(quadratic_weighted_kappa(target.astype(int).tolist(), train_predictions)))
-    print('RMSE {}', format(rmse(target, [r[0] for r in results['train']])))
-
-    print("True Distribution:")
-    print(pd.value_counts(target, normalize=True).sort_index())
-    print("Test Predicted Distribution:")
-    print(pd.value_counts(test_predictions, normalize=True).sort_index())
-    print("Train Predicted Distribution:")
-    print(pd.value_counts(train_predictions, normalize=True).sort_index())
-    pd.DataFrame(sk_cmatrix(target, train_predictions), index=list(range(5)), columns=list(range(5)))
-    submission = pd.DataFrame({'PetID': test_id['PetID'].tolist(), 'AdoptionSpeed': test_predictions})
-    submission.head()
-    submission.to_csv('submission.csv', index=False)
 
 def get_data_with_features_engineering():
+    import matplotlib.pyplot as plt
     plt.rcParams['figure.figsize'] = (12, 9)
     plt.style.use('ggplot')
 
@@ -1071,16 +879,19 @@ def get_data_with_features_engineering():
     print(df.shape)
     return df
 
-if __name__ =='__main__':
-    global_file = 1
-    if global_file:
-        df = pd.read_csv('global.csv',header=0, sep=";")
-        df = reduce_mem_usage(df)
-    else:
-        df = get_data_with_features_engineering()
-    df_train = df[~df.AdoptionSpeed.isnull()]
-    df_test = df[df.AdoptionSpeed.isnull()]
-    df_test.drop('AdoptionSpeed', axis=1, inplace=True)
-    df.to_csv('global.csv', sep=";", header=True, index=False)
-    del df
-    run_model(df_train, df_test)
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Predict PetFinder adoption speeds from cached features")
+    parser.add_argument("--features", default="global.csv", help="Semicolon-separated feature table")
+    parser.add_argument("--output", default="submission.csv")
+    args = parser.parse_args()
+    if os.path.realpath(args.features) == os.path.realpath(args.output):
+        parser.error("Choose an output file distinct from the feature cache")
+    df = pd.read_csv(args.features, sep=";", dtype={"PetID": str})
+    for col in df.select_dtypes(include=["object", "string"]).columns:
+        if col != "PetID":
+            df[col] = df[col].astype("category")
+    labelled = df["AdoptionSpeed"].notna()
+    submission = run_model(df.loc[labelled], df.loc[~labelled])
+    submission.to_csv(args.output, index=False)
