@@ -1,24 +1,27 @@
-import pandas as pd
-import numpy as np
-from sklearn.metrics import cohen_kappa_score
-
+import csv
 import difflib
-
-from pandas import json_normalize
-
+import io
+import json
 import os
+from math import sqrt
+from os.path import join as jp
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from sklearn.decomposition import NMF
-from sklearn.feature_extraction.text import TfidfVectorizer, CountVectorizer
-from sklearn.metrics import mean_squared_error
-from sklearn.model_selection import GroupKFold, StratifiedGroupKFold, StratifiedKFold
-from sklearn.decomposition import TruncatedSVD
-import json
-from math import sqrt
-
-from os.path import join as jp
+import numpy as np
+import pandas as pd
+from pandas import json_normalize
+from sklearn.decomposition import NMF, TruncatedSVD
+from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
+from sklearn.metrics import cohen_kappa_score, mean_squared_error
+from sklearn.model_selection import (
+    GroupKFold,
+    GroupShuffleSplit,
+    KFold,
+    ShuffleSplit,
+    StratifiedGroupKFold,
+    StratifiedKFold,
+)
 
 # Any results you write to the current directory are saved as output.
 input_dir = jp(os.pardir, 'input')
@@ -28,7 +31,8 @@ test_data_path = '../input/petfinder-adoption-prediction/test/test.csv'
 
 
 def quadratic_weighted_kappa(y, predictions):
-    return cohen_kappa_score(y, predictions, labels=range(5), weights="quadratic")
+    # Supplying explicit labels to sklearn silently drops rows outside that set.
+    return cohen_kappa_score(_classes(y), _classes(predictions), labels=range(5), weights="quadratic")
 
 
 class OptimizedRounder:
@@ -77,18 +81,26 @@ class OptimizedRounder:
     def _threshold(scores, index):
         if index == 0:
             return scores[0]
-        if index == len(scores):
-            return np.nextafter(scores[-1], np.inf)
-        left, right = scores[index - 1:index + 1]
-        midpoint = left / 2 + right / 2
-        return midpoint if left < midpoint else right
+        # A terminal cut must lie strictly above every observed prediction.
+        # No finite float lies above float64's largest value.
+        with np.errstate(under="ignore"):
+            if index == len(scores):
+                last = scores[-1]
+                return np.inf if last == np.finfo(float).max else np.nextafter(last, np.inf)
+            left, right = scores[index - 1:index + 1]
+            midpoint = left / 2 + right / 2
+            return midpoint if left < midpoint <= right else right
 
     def predict(self, X, coef=None):
         values = np.asarray(X, dtype=float)
         if not np.isfinite(values).all():
             raise ValueError("Predictions must be finite")
         thresholds = self.coef_ if coef is None else np.asarray(coef, dtype=float)
-        if thresholds.shape != (4,) or not np.isfinite(thresholds).all():
+        # Permit the upper sentinel only for the fitted cuts (or their copy).
+        valid = np.isfinite(thresholds)
+        if np.array_equal(thresholds, getattr(self, "coef_", None)):
+            valid |= np.isposinf(thresholds)
+        if thresholds.shape != (4,) or not valid.all():
             raise ValueError("Expected four finite thresholds")
         thresholds = np.sort(thresholds)
         return np.searchsorted(thresholds, values, side="right")
@@ -97,19 +109,25 @@ class OptimizedRounder:
         return self.coef_.copy()
 
 
-def validate_labels(values):
-    labels = np.asarray(values, dtype=float)
-    if labels.ndim != 1 or not np.isin(labels, range(5)).all():
+def _classes(values):
+    raw = np.asarray(values)
+    if raw.ndim != 1 or raw.dtype.kind in "bc":
         raise ValueError("AdoptionSpeed labels must be integers from 0 to 4")
+    labels = raw.astype(float)
+    if not np.isin(labels, range(5)).all():
+        raise ValueError("AdoptionSpeed labels must be integers from 0 to 4")
+    return labels.astype(int)
+
+
+def validate_labels(values):
+    labels = _classes(values)
     if np.unique(labels).size < 2:
         raise ValueError("At least two adoption speeds are required to calculate kappa")
-    return labels.astype(int)
+    return labels
 
 
 def impact_coding(data, feature, target="y", n_folds=20):
     """Estimate each training row's category mean without that fold's targets."""
-    from sklearn.model_selection import KFold
-
     splits = KFold(n_splits=min(n_folds, len(data)), shuffle=True, random_state=42)
     encoded = pd.Series(index=data.index, dtype=float)
     for train_idx, valid_idx in splits.split(data):
@@ -824,8 +842,13 @@ def features_engineering(dfs):
 
 # MODELISATION
 def _folds(target, groups, n_splits):
+    if not isinstance(n_splits, (int, np.integer)) or n_splits < 2:
+        raise ValueError("Validation requires at least two folds")
     if groups is None:
-        splitter = StratifiedKFold(n_splits=n_splits, random_state=42, shuffle=True)
+        count = min(n_splits, len(target))
+        minimum = np.unique(target, return_counts=True)[1].min()
+        strategy = StratifiedKFold if minimum >= count else KFold
+        splitter = strategy(n_splits=count, random_state=42, shuffle=True)
         return list(splitter.split(target, target))
     count = min(n_splits, len(np.unique(groups)))
     if count < 2:
@@ -838,7 +861,29 @@ def _folds(target, groups, n_splits):
     return list(GroupKFold(n_splits=count).split(target, target, groups))
 
 
-def _estimates(values, size):
+def _stopping_split(size, groups):
+    """Reserve rows or whole rescuers using membership alone, never their labels."""
+    rows = np.arange(size)
+    if groups is None:
+        if size < 2:
+            return None
+        split = ShuffleSplit(n_splits=1, test_size=0.2, random_state=42)
+        return next(split.split(rows))
+    if len(groups) != size or pd.isna(groups).any():
+        raise ValueError("Expected one rescuer per training row")
+    if len(np.unique(groups)) < 2:
+        return None
+    split = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=42)
+    return next(split.split(rows, groups=groups))
+
+
+def _estimates(values, index):
+    size = len(index)
+    if isinstance(values, (pd.Series, pd.DataFrame)) and not values.index.equals(index):
+        if (len(values) != size or not index.is_unique or not values.index.is_unique
+                or not index.isin(values.index).all()):
+            raise ValueError("Prediction indices must match the requested rows")
+        values = values.reindex(index)
     result = np.asarray(values, dtype=float)
     if result.shape not in ((size,), (size, 1)) or not np.isfinite(result).all():
         raise ValueError("Expected one finite estimate per row")
@@ -846,7 +891,7 @@ def _estimates(values, size):
 
 
 def run_cv_model(df_train, df_test, target, model_fn, params=None, eval_fn=None,
-                 label="model", N_SPLITS=5, groups=None):
+                 label="model", N_SPLITS=5, groups=None, *, report=True):
     """Produce one continuous prediction per held-out row and average test estimates."""
     for column in (target, groups):
         if isinstance(column, pd.Series) and not column.index.equals(df_train.index):
@@ -859,11 +904,14 @@ def run_cv_model(df_train, df_test, target, model_fn, params=None, eval_fn=None,
     pred_test = np.zeros(len(df_test))
     cv_scores, qwk_scores, importance = [], [], []
     for fold, (dev, valid) in enumerate(folds, start=1):
+        options = {}
+        if model_fn is runGB and groups is not None:
+            options["training_groups"] = np.asarray(groups)[dev]
         estimates, predictions, weights = model_fn(
             df_train.iloc[dev], target[dev], df_train.iloc[valid], target[valid],
-            df_test, dict(params or {}), label)
-        pred_train[valid] = _estimates(estimates, len(valid))
-        pred_test += _estimates(predictions, len(df_test)) / len(folds)
+            df_test, dict(params or {}), label, **options)
+        pred_train[valid] = _estimates(estimates, df_train.index[valid])
+        pred_test += _estimates(predictions, df_test.index) / len(folds)
         if eval_fn is not None:
             cv_scores.append(eval_fn(target[valid], pred_train[valid]))
         # Never fit thresholds on the same labels used for a validation score.
@@ -874,10 +922,11 @@ def run_cv_model(df_train, df_test, target, model_fn, params=None, eval_fn=None,
             qwk_scores.append(quadratic_weighted_kappa(target[valid], classes))
         importance.append(pd.DataFrame({"feature": df_train.columns,
                                         "importance": weights, "fold": fold}))
-    if cv_scores:
+    if report and cv_scores:
         print(f"{label} RMSE mean {np.mean(cv_scores):.5f}, std {np.std(cv_scores):.5f}")
     pooled = quadratic_weighted_kappa(target, np.digitize(pred_train, [0.5, 1.5, 2.5, 3.5]))
-    print(f"{label} pooled out-of-fold QWK {pooled:.5f}")
+    if report:
+        print(f"{label} pooled out-of-fold QWK {pooled:.5f}")
     return {"label": label, "train": pred_train, "test": pred_test, "cv": cv_scores,
             "qwk": qwk_scores, "pooled_qwk": pooled,
             "importance": pd.concat(importance, ignore_index=True)}
@@ -896,38 +945,68 @@ def fold_categories(train, valid, test):
     return frames
 
 
-def runGB(train_X, train_y, test_X, test_y, test_X2, params, mode):
-    train_X, test_X, test_X2 = fold_categories(train_X, test_X, test_X2)
+def _training_rounds(train_X, train_y, training_groups, params, mode, rounds, early_stop, interval):
+    """Keep the tuning model and its training-only vocabulary local to this step."""
+    split = _stopping_split(len(train_X), training_groups) if early_stop else None
+    if split is None:
+        return rounds
+    fit, stop = split
+    inner_X, stop_X, _ = fold_categories(train_X.iloc[fit], train_X.iloc[stop], train_X.iloc[:0])
+    if mode == "LGB":
+        import lightgbm as lgb
+
+        inner = lgb.Dataset(inner_X, label=train_y[fit])
+        stopping = lgb.Dataset(stop_X, label=train_y[stop], reference=inner)
+        selection = lgb.train(
+            params, inner, num_boost_round=rounds, valid_sets=[stopping],
+            callbacks=[lgb.log_evaluation(interval), lgb.early_stopping(early_stop, verbose=False)],
+        )
+        return selection.best_iteration or rounds
+
+    import xgboost as xgb
+
+    inner = xgb.DMatrix(inner_X, label=train_y[fit], enable_categorical=True)
+    stopping = xgb.DMatrix(stop_X, label=train_y[stop], enable_categorical=True)
+    selection = xgb.train(
+        params, inner, num_boost_round=rounds, evals=[(stopping, "stopping")],
+        early_stopping_rounds=early_stop, verbose_eval=interval,
+    )
+    return selection.best_iteration + 1
+
+
+def runGB(train_X, train_y, test_X, test_y, test_X2, params, mode, *, training_groups=None):
+    """Choose rounds on an inner split, then refit with every outer training row.
+
+    The callback keeps test_y for compatibility. Neither booster uses it.
+    """
+    if mode not in ("LGB", "XGB"):
+        raise ValueError(f"Unknown model: {mode}")
+    params = dict(params)
     rounds = params.pop("num_rounds")
     interval = params.pop("verbose_eval")
     early_stop = params.pop("early_stop", None)
+    train_y = np.asarray(train_y)
+    rounds = _training_rounds(train_X, train_y, training_groups, params, mode, rounds, early_stop, interval)
+    train_X, test_X, test_X2 = fold_categories(train_X, test_X, test_X2)
     if mode == "LGB":
         import lightgbm as lgb
 
         train = lgb.Dataset(train_X, label=train_y)
-        valid = lgb.Dataset(test_X, label=test_y, reference=train)
-        callbacks = [lgb.log_evaluation(interval)]
-        if early_stop:
-            callbacks.append(lgb.early_stopping(early_stop, verbose=False))
-        model = lgb.train(params, train, num_boost_round=rounds,
-                          valid_sets=[valid], callbacks=callbacks)
+        model = lgb.train(params, train, num_boost_round=rounds)
         return model.predict(test_X), model.predict(test_X2), model.feature_importance()
-    if mode == "XGB":
-        import xgboost as xgb
 
-        train = xgb.DMatrix(train_X, label=train_y, enable_categorical=True)
-        valid = xgb.DMatrix(test_X, label=test_y, enable_categorical=True)
-        model = xgb.train(params, train, num_boost_round=rounds, evals=[(valid, "valid")],
-                          early_stopping_rounds=early_stop, verbose_eval=interval)
-        end = model.best_iteration + 1 if early_stop else rounds
-        weights = model.get_score()
-        return (model.predict(valid, iteration_range=(0, end)),
-                model.predict(xgb.DMatrix(test_X2, enable_categorical=True), iteration_range=(0, end)),
-                [weights.get(name, 0) for name in train_X.columns])
-    raise ValueError(f"Unknown model: {mode}")
+    import xgboost as xgb
+
+    train = xgb.DMatrix(train_X, label=train_y, enable_categorical=True)
+    valid = xgb.DMatrix(test_X, enable_categorical=True)
+    model = xgb.train(params, train, num_boost_round=rounds)
+    weights = model.get_score()
+    return (model.predict(valid),
+            model.predict(xgb.DMatrix(test_X2, enable_categorical=True)),
+            [weights.get(name, 0) for name in train_X.columns])
 
 
-def run_model(df_train, df_test, n_splits=5):
+def _predict_cache(df_train, df_test, n_splits, *, report):
     target = validate_labels(df_train["AdoptionSpeed"])
     groups = df_train.get("RescuerID")
     train = df_train.drop(columns=["PetID", "AdoptionSpeed", "RescuerID"], errors="ignore")
@@ -950,19 +1029,50 @@ def run_model(df_train, df_test, n_splits=5):
               'verbosity': -1,
               'data_random_seed': 17,
               'early_stop': 800,
-              'verbose_eval': 100,
+              'verbose_eval': 100 if report else 0,
               'num_rounds': 10000, }
 
     results = run_cv_model(train, test, target, runGB, lgb_params, rmse, "LGB", n_splits,
-                           groups=groups)
-    importance = results["importance"].groupby("feature")["importance"].mean()
-    print(importance.sort_values(ascending=False).head(20))
-    print("Out-of-fold RMSE", rmse(target, results["train"]))
-
+                           groups=groups, report=report)
     rounder = OptimizedRounder().fit(results["train"], target)
-    print("Submission thresholds", rounder.coefficients())
+    if report:
+        importance = results["importance"].groupby("feature")["importance"].mean()
+        print(importance.sort_values(ascending=False).head(20))
+        print("Out-of-fold RMSE", rmse(target, results["train"]))
+        print("Submission thresholds", rounder.coefficients())
     predictions = rounder.predict(results["test"])
     return pd.DataFrame({"PetID": df_test["PetID"].to_numpy(), "AdoptionSpeed": predictions})
+
+
+def calibrated_holdout(df_train, n_splits=5):
+    """Reserve independent pets before choosing folds, tree counts or ordinal cuts."""
+    split = _stopping_split(len(df_train), df_train.get("RescuerID"))
+    if split is None:
+        return None
+    fit, valid = split
+    training = df_train.iloc[fit]
+    if (training.AdoptionSpeed.nunique() < 2
+            or ("RescuerID" in training and training.RescuerID.nunique() < 2)):
+        return None
+    held_out = df_train.iloc[valid].drop(columns="AdoptionSpeed")
+    prediction = _predict_cache(training, held_out, n_splits, report=False)
+    return valid, prediction
+
+
+def run_model(df_train, df_test, n_splits=5, *, evaluate=True):
+    if evaluate:
+        result = calibrated_holdout(df_train, n_splits)
+        if result is None:
+            print("Independent evaluation unavailable for these rescuer and class counts")
+        else:
+            valid, prediction = result
+            actual = df_train.iloc[valid].AdoptionSpeed
+            if actual.nunique() < 2:
+                print("Independent QWK unavailable on a single-class holdout")
+            else:
+                score = quadratic_weighted_kappa(actual, prediction.AdoptionSpeed)
+                print(f"Independent calibrated QWK {score:.5f} on {len(valid)} pets")
+    return _predict_cache(df_train, df_test, n_splits, report=True)
 
 
 def get_data_with_features_engineering():
@@ -983,11 +1093,37 @@ def get_data_with_features_engineering():
     print(df.shape)
     return df
 
+def _cache_lines(stream):
+    # pandas' C parser silently truncates text at the first NUL byte.
+    for number, line in enumerate(stream, start=1):
+        if "\x00" in line:
+            raise ValueError(f"NUL character in feature cache at line {number}")
+        yield line
+
+
 def read_cache(path):
     """Keep identifier text intact and split on explicitly empty targets only."""
+    if not hasattr(path, "read"):
+        with Path(path).open(encoding="utf-8-sig", newline="") as stream:
+            return read_cache(stream)
+    if isinstance(path.read(0), bytes):
+        path = io.StringIO(path.read().decode("utf-8-sig"), newline="")
+    origin = path.tell()
+    reader = csv.reader(_cache_lines(path), delimiter=";", strict=True)
+    try:
+        header = next(reader, [])
+        if not header or len(header) != len(set(header)):
+            raise ValueError("Expected unique feature cache columns")
+        for row in reader:
+            if len(row) != len(header):
+                raise ValueError(f"Unexpected cache field count at line {reader.line_num}")
+    except csv.Error as error:
+        raise ValueError(f"Malformed feature cache at line {reader.line_num}") from error
+    path.seek(origin)
     converters = dict.fromkeys(("PetID", "RescuerID", "AdoptionSpeed"), str)
     df = pd.read_csv(path, sep=";", converters=converters, skip_blank_lines=False)
-    if not {"AdoptionSpeed", "PetID"}.issubset(df) or not isinstance(df.index, pd.RangeIndex):
+    if (not {"AdoptionSpeed", "PetID"}.issubset(df) or not isinstance(df.index, pd.RangeIndex)
+            or not set(df.columns).difference({"AdoptionSpeed", "PetID", "RescuerID"})):
         raise ValueError("Expected semicolon-separated PetID, AdoptionSpeed and feature columns")
     labelled = df.AdoptionSpeed.ne("")
     for column in ("PetID", "RescuerID"):
@@ -1010,15 +1146,17 @@ def save_submission(path, frame, expected_ids):
             or frame.PetID.tolist() != list(expected_ids) or not frame.PetID.is_unique
             or not frame.AdoptionSpeed.isin(range(5)).all()):
         raise ValueError("Expected one valid adoption speed per test PetID, in order")
+    frame = frame.assign(AdoptionSpeed=_classes(frame.AdoptionSpeed))
     path = Path(path)
-    stream = NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=path.parent, delete=False)
-    temporary = Path(stream.name)
+    temporary = None
     try:
-        with stream:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
             frame.to_csv(stream, index=False)
         temporary.replace(path)
     finally:
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def main(argv=None):
@@ -1027,6 +1165,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Predict PetFinder adoption speeds from cached features")
     parser.add_argument("--features", default="global.csv", help="Semicolon-separated feature table")
     parser.add_argument("--output", default="submission.csv")
+    parser.add_argument("--skip-holdout", action="store_true", help="Skip the independent calibration check")
     args = parser.parse_args(argv)
     try:
         if (os.path.realpath(args.features) == os.path.realpath(args.output)
@@ -1034,8 +1173,8 @@ def main(argv=None):
             parser.error("Choose an output file distinct from the feature cache")
         train, test = read_cache(args.features)
         if "RescuerID" not in train:
-            print("No RescuerID in cache. Validation uses stratified rows.")
-        submission = run_model(train, test)
+            print("No RescuerID in cache. Validation uses row splits with stratification when feasible.")
+        submission = run_model(train, test, evaluate=not args.skip_holdout)
         save_submission(args.output, submission, test.PetID)
     except (OSError, ValueError) as error:
         parser.error(str(error))
